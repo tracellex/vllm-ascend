@@ -29,6 +29,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
+from vllm_ascend.attention.context_parallel.kv_trace import trace_p
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
@@ -426,7 +427,11 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
             # collectives during graph replay. wait() adds a stream dependency.
             attn_q_gather_handle.wait()
         k_li, k_li_scale, slot_mapping = self._gather_cache_inputs(k_li, k_li_scale, indexer_metadata)
+        trace_slots = slot_mapping[: indexer_metadata.num_actual_tokens]
+        trace_values = (k_li,) if k_li_scale is None else (k_li, k_li_scale)
+        trace_p(self, self.k_cache.prefix, "p_indexer_gathered", trace_slots, self.k_cache.kv_cache, trace_values)
         self.write_cache(k_li, k_li_scale, slot_mapping)
+        trace_p(self, self.k_cache.prefix, "p_indexer_cache", trace_slots, self.k_cache.kv_cache)
         if not compute_topk:
             return None
 

@@ -36,6 +36,12 @@ def _strict_binary_env(name: str, default: str = "0") -> bool:
 
 
 env_variables: dict[str, Callable[[], Any]] = {
+    # Temporary correctness-only KV probe. Binary 0/1, default 0; not sensitive.
+    # Enabling adds bounded D2H synchronization and must never measure performance.
+    "VLLM_ASCEND_KV_TRACE": lambda: _strict_binary_env("VLLM_ASCEND_KV_TRACE"),
+    # Writable directory for small tensor evidence; default /tmp/ascend-kv-trace.
+    # Path is not a credential; artifacts contain sampled model KV/request IDs.
+    "VLLM_ASCEND_KV_TRACE_DIR": lambda: os.getenv("VLLM_ASCEND_KV_TRACE_DIR", "/tmp/ascend-kv-trace"),
     # max compile thread number for package building. Usually, it is set to
     # the number of CPU cores. If not set, the default value is None, which
     # means all number of CPU cores will be used.

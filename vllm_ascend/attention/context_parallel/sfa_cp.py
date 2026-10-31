@@ -24,6 +24,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_cp_local_query_key_lens,
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.context_parallel.kv_trace import trace_p
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     build_sfa_dcp_replicated_block_table,
     build_sfa_dcp_replicated_slot_mapping,
@@ -796,6 +797,9 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
 
         if kv_cache is not None:
             assert fused_kv_no_split is not None
+            trace_slots = slot_mapping_sfa[: attn_metadata.num_actual_tokens]
+            trace_caches = kv_cache[: 1 if self.qk_rope_head_dim == 0 or self.uses_packed_sfa_main_cache else 2]
+            trace_p(self, self.layer_name, "p_main_gathered", trace_slots, trace_caches, (fused_kv_no_split,))
             if self.qk_rope_head_dim == 0 and not self.uses_packed_sfa_main_cache:
                 values = fused_kv_no_split[: attn_metadata.num_actual_tokens]
                 torch_npu.npu_scatter_nd_update_(
@@ -803,6 +807,7 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
                     slot_mapping_sfa[: values.shape[0]].view(-1, 1),
                     values.to(kv_cache[0].dtype),
                 )
+                trace_p(self, self.layer_name, "p_main_cache", trace_slots, trace_caches)
                 return None, None
             if self.uses_packed_sfa_main_cache:
                 DeviceOperator.scatter_cache(
@@ -824,6 +829,7 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
                     value_cache=kv_cache[1],
                     slot_mapping=slot_mapping_sfa[: attn_metadata.num_actual_tokens],
                 )
+            trace_p(self, self.layer_name, "p_main_cache", trace_slots, trace_caches)
         return k_pe, k_nope
 
     def _execute_sparse_flash_attention_process(

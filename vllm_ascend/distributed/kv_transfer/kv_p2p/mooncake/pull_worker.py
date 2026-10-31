@@ -26,6 +26,8 @@ from vllm.v1.kv_cache_interface import (
     SlidingWindowSpec,
 )
 
+from vllm_ascend import envs
+from vllm_ascend.attention.context_parallel.kv_trace import KVTrace, record_pull, trace_d_complete
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
@@ -81,6 +83,8 @@ class MooncakePullRecvingThread(threading.Thread):
     ) -> None:
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
+        self._kv_diag_trace = KVTrace()
+        self._kv_trace_remote_ids = {}
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.kv_cache_config = kv_cache_config
@@ -203,6 +207,11 @@ class MooncakePullRecvingThread(threading.Thread):
                 )
             finally:
                 for request_id in requests:
+                    if request_id not in failed_request_ids:
+                        try:
+                            trace_d_complete(self, request_id)
+                        except Exception:
+                            logger.exception("KV diagnostic snapshot failed for request %s", request_id)
                     self.finished_requests.put((request_id, request_id in failed_request_ids))
                 self.request_queue.task_done()
 
@@ -531,6 +540,8 @@ class MooncakePullRecvingThread(threading.Thread):
         requests: dict[str, ReqMeta],
     ) -> set[str]:
         """Build and execute transfer buckets for one producer engine."""
+        if envs.VLLM_ASCEND_KV_TRACE:
+            self._kv_trace_remote_ids = {key: value.remote_request_id for key, value in requests.items()}
         remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
         tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
         layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
@@ -1418,6 +1429,35 @@ class MooncakePullRecvingThread(threading.Thread):
                 "Mooncake KV transfer failed for remote "
                 f"PP/PCP/TP rank {remote_pp_rank}/{remote_pcp_rank}/{remote_tp_rank}, ret={ret}"
             )
+        if envs.VLLM_ASCEND_KV_TRACE:
+            for spec_index, entries_by_layer in transfer_entries_by_spec.items():
+                for (local_index, remote_index), entries in entries_by_layer.items():
+                    layer = self.layer_names[local_index]
+                    spec_info = dict(
+                        type=type(self.kv_cache_specs[spec_index]).__name__,
+                        block_size=self.layer_block_sizes[local_index],
+                        spec_index=spec_index,
+                        local_layer_index=local_index,
+                        remote_layer_index=remote_index,
+                        remote_pp_rank=remote_pp_rank,
+                        remote_pcp_rank=remote_pcp_rank,
+                        remote_tp_rank=remote_tp_rank,
+                    )
+                    for request_id, local_blocks, remote_blocks in entries:
+                        record_pull(
+                            self,
+                            dict(
+                                request_id=request_id,
+                                remote_request_id=self._kv_trace_remote_ids.get(request_id),
+                                remote_handshake_port=tp_metadata.handshake_port,
+                            ),
+                            layer,
+                            spec_info,
+                            local_blocks,
+                            remote_blocks,
+                            session_id,
+                            spec_index,
+                        )
         transfer_elapsed_ms = (time.perf_counter() - transfer_start_time) * 1000
         logger.info(
             "KV cache transfer for requests %s took %.2f ms (%d ranges, %d bytes). "
@@ -1579,6 +1619,7 @@ class MooncakePullConnectorWorker(MooncakeBaseConnectorWorker):
                 device=torch.npu.current_device(),
                 ready_event=ready_event,
             )
+            self._recving_thread.kv_caches = kv_caches
             self._recving_thread.start()
             if not ready_event.wait(timeout=10):
                 raise RuntimeError("Timed out starting Mooncake pull receiving thread")
