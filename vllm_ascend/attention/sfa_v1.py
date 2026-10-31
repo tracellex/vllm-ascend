@@ -29,6 +29,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
     is_pcp_decode_sharding_enabled,
 )
+from vllm_ascend.attention.context_parallel.kv_boundary_trace import trace_attention
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
@@ -2038,13 +2039,40 @@ class AscendSFAImpl(MLAAttentionImpl):
         # native
         else:
             assert self.fused_qkv_a_proj is not None, "q lora is required for DSA."
+            trace_attention(
+                self,
+                "sfa_native_input",
+                attn_metadata,
+                "local",
+                dict(hidden=hidden_states),
+                input_is_sequence_parallel=input_is_sequence_parallel,
+                gather_full_o_proj=parallel_context.gather_full_o_proj,
+            )
             qkv_lora = self.fused_qkv_a_proj(hidden_states)[0]
+            trace_attention(
+                self,
+                "sfa_qkv_raw",
+                attn_metadata,
+                "local",
+                dict(qkv_lora=qkv_lora),
+                input_is_sequence_parallel=input_is_sequence_parallel,
+                gather_full_o_proj=parallel_context.gather_full_o_proj,
+            )
             q_c, kv_no_split = qkv_lora.split(
                 [self.q_lora_rank, self.kv_lora_rank + self.qk_rope_head_dim],
                 dim=-1,
             )
             assert self.q_a_layernorm is not None, "q_a_layernorm must be initialized"
             q_c = self.q_a_layernorm(q_c)
+            trace_attention(
+                self,
+                "sfa_qkv_normalized",
+                attn_metadata,
+                "local",
+                dict(q_c=q_c, kv_no_split=kv_no_split),
+                input_is_sequence_parallel=input_is_sequence_parallel,
+                gather_full_o_proj=parallel_context.gather_full_o_proj,
+            )
 
             # The prepared hidden states feed the indexer's k path (same stage
             # as the weights path input).
@@ -2144,6 +2172,27 @@ class AscendSFAImpl(MLAAttentionImpl):
         # inside the indexer's forward would leave their gate closed.
         with attention_transfer_window():
             if has_local_query:
+                trace_attention(
+                    self,
+                    "sfa_sparse_inputs",
+                    attn_metadata,
+                    "local",
+                    dict(
+                        ql_nope=ql_nope,
+                        q_pe=q_pe,
+                        topk=topk_indices,
+                        seq_q=actual_seq_lengths_query,
+                        seq_k=actual_seq_lengths_key,
+                        block_table=attn_metadata.block_table,
+                        query_start_loc=getattr(
+                            getattr(attn_metadata, "dsa_cp_context", None), "query_start_loc", None
+                        ),
+                    ),
+                    input_is_sequence_parallel=input_is_sequence_parallel,
+                    gather_full_o_proj=parallel_context.gather_full_o_proj,
+                    kv_cache=kv_cache,
+                    slot_mapping=slot_mapping_sfa,
+                )
                 attn_output = self._execute_sparse_flash_attention_process(
                     ql_nope,
                     q_pe,
@@ -2155,7 +2204,25 @@ class AscendSFAImpl(MLAAttentionImpl):
                 )
 
         if has_local_query:
+            trace_attention(
+                self,
+                "sfa_sparse_output",
+                attn_metadata,
+                "local",
+                dict(attn_output=attn_output),
+                input_is_sequence_parallel=input_is_sequence_parallel,
+                gather_full_o_proj=parallel_context.gather_full_o_proj,
+            )
             attn_output = self._v_up_proj(attn_output)
+            trace_attention(
+                self,
+                "sfa_v_up_output",
+                attn_metadata,
+                "local",
+                dict(attn_output=attn_output),
+                input_is_sequence_parallel=input_is_sequence_parallel,
+                gather_full_o_proj=parallel_context.gather_full_o_proj,
+            )
         else:
             # The O-proj below still joins its PCP/TP collectives.
             attn_output = hidden_states.new_zeros((ql_nope.shape[0], self.local_num_heads * self.v_head_dim))
@@ -2177,6 +2244,15 @@ class AscendSFAImpl(MLAAttentionImpl):
                 parallel_context.gather_full_o_proj,
             )
 
+        trace_attention(
+            self,
+            "sfa_o_proj_output",
+            attn_metadata,
+            "local" if input_is_sequence_parallel else "replicated",
+            dict(output=output[:num_input_tokens]),
+            input_is_sequence_parallel=input_is_sequence_parallel,
+            gather_full_o_proj=parallel_context.gather_full_o_proj,
+        )
         maybe_save_kv_layer_to_connector(layer_name, list(kv_cache))
 
         return output

@@ -29,6 +29,7 @@ from vllm.v1.attention.backends.mla.index_group import (
     get_sparse_mla_index_group_max_rows,
 )
 
+from vllm_ascend.attention.context_parallel.kv_boundary_trace import trace_decoder
 from vllm_ascend.utils import enable_dsa_cp, is_rot_weight_used
 from vllm_ascend.worker.v2 import pp_transport
 
@@ -103,6 +104,8 @@ class AscendDSACPDecoderLayer(DeepseekV2DecoderLayer):
         residual: torch.Tensor | None,
         llama_4_scaling: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        input_layout = "local" if self.input_is_sequence_parallel else "replicated"
+        trace_decoder(self, "decoder_entry", hidden_states, residual, positions, input_layout)
         if (
             not self.input_is_sequence_parallel
             or llama_4_scaling is not None
@@ -111,26 +114,48 @@ class AscendDSACPDecoderLayer(DeepseekV2DecoderLayer):
             # Preserve the first replicated -> SP transition and configurations
             # whose attention/projection contract requires the upstream path.
             hidden_states, residual = super().forward(positions, hidden_states, residual, llama_4_scaling)
+            trace_decoder(
+                self,
+                "decoder_super_return",
+                hidden_states,
+                residual,
+                positions,
+                "local" if self.use_sequence_parallel_moe else "replicated",
+            )
         else:
             # Attention and MoE share the same contiguous TP token shard. The
             # backend owns any head reduction; a second model-level RS is invalid.
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            trace_decoder(self, "decoder_input_norm", hidden_states, residual, positions, "local")
             output_scale = 1.0 / self.routed_scaling_factor if hidden_states.dtype == torch.float16 else 1.0
             hidden_states = self.self_attn.mla_attn.forward_sequence_parallel(
                 positions, hidden_states, output_scale=output_scale
             )
+            trace_decoder(self, "decoder_attn_return", hidden_states, residual, positions, "local")
             # The backend scales partial projections before TP reduction to
             # preserve upstream's FP16 overflow protection.
             if hidden_states.dtype == torch.float16 and self.layer_idx == 0:
                 residual *= 1.0 / self.routed_scaling_factor
             hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+            trace_decoder(self, "decoder_post_attn_norm", hidden_states, residual, positions, "local")
             hidden_states = self.mlp(hidden_states, already_sequence_parallel=True)
+            trace_decoder(self, "decoder_mlp_return", hidden_states, residual, positions, "local")
         if self.gather_sequence_parallel_output:
             # A one-token shard can have the global row count. The producer's
             # layout, rather than tensor shape, determines boundary restoration.
             combined = tensor_model_parallel_all_gather(torch.cat([hidden_states, residual], dim=-1), 0)
             hidden_states, residual = combined[: positions.shape[0]].chunk(2, dim=-1)
             hidden_states, residual = hidden_states.contiguous(), residual.contiguous()
+        trace_decoder(
+            self,
+            "decoder_exit",
+            hidden_states,
+            residual,
+            positions,
+            "replicated"
+            if self.gather_sequence_parallel_output
+            else ("local" if self.use_sequence_parallel_moe else "replicated"),
+        )
         return hidden_states, residual
 
 
