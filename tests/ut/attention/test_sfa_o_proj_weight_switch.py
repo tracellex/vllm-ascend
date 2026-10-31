@@ -349,6 +349,7 @@ class TestAscendSFAOProjWeightSwitch(TestBase):
 
     def test_legacy_custom_projection_keeps_its_own_communication(self):
         impl = self._make_impl()
+        impl.tp_size = 2
         impl.enable_dsa_cp_full_o_proj = False
         hidden = torch.arange(8, dtype=torch.float32).reshape(2, 4)
         expected = torch.arange(6, dtype=torch.float32).reshape(2, 3)
@@ -366,6 +367,86 @@ class TestAscendSFAOProjWeightSwitch(TestBase):
         impl.o_proj.assert_called_once_with(hidden)
         exchange.assert_not_called()
         reduce.assert_not_called()
+
+    def test_consumer_sharded_projection_matches_dense_reference(self):
+        # DSA-CP owns contiguous token shards but each shard has every head.
+        # Check the exchanged tensor against independently sliced dense input,
+        # and the projection against a dense matrix multiply on all tokens.
+        for tp_size in (1, 2, 8):
+            for full_switch in (False, True):
+                for sequence_parallel in (False, True):
+                    for reduce_results in ((False,) if sequence_parallel else (False, True)):
+                        with self.subTest(tp=tp_size, full=full_switch, sp=sequence_parallel, reduce=reduce_results):
+                            local_tokens = (5 + tp_size - 1) // tp_size
+                            padded_tokens = local_tokens * tp_size
+                            hidden = torch.arange(padded_tokens * tp_size * 2, dtype=torch.float32).reshape(
+                                padded_tokens, tp_size * 2
+                            ) / 16
+                            hidden[5:].zero_()
+                            weight = torch.arange(tp_size * 2 * 3, dtype=torch.float32).reshape(tp_size * 2, 3) / 8
+                            expected = hidden @ weight
+                            partials = [
+                                hidden[:, r * 2 : (r + 1) * 2] @ weight[r * 2 : (r + 1) * 2] for r in range(tp_size)
+                            ]
+                            for rank in range(tp_size):
+                                impl = self._make_impl()
+                                impl.tp_size = tp_size
+                                impl.num_heads = 1
+                                impl.v_head_dim = 2
+                                impl.enable_dsa_cp_full_o_proj = full_switch
+                                local_start = rank * local_tokens
+                                local_hidden = hidden[local_start : local_start + local_tokens].clone()
+                                group = SimpleNamespace(device_group=object(), rank_in_group=rank)
+
+                                def exchange(recv, send, *, group, rank=rank):
+                                    # Each destination gets all source token shards
+                                    # for its own head partition, in token order.
+                                    expected_send = torch.cat(local_hidden.split(2, dim=1), dim=0)
+                                    torch.testing.assert_close(send, expected_send)
+                                    recv.copy_(hidden[:, rank * 2 : (rank + 1) * 2])
+
+                                def project(x, rank=rank):
+                                    torch.testing.assert_close(x, hidden[:, rank * 2 : (rank + 1) * 2])
+                                    partial = x @ weight[rank * 2 : (rank + 1) * 2]
+                                    if reduce_results:
+                                        partial = partial + sum(partials[:rank] + partials[rank + 1 :])
+                                    return (partial,)
+
+                                impl.o_proj = MagicMock(side_effect=project)
+                                impl.o_proj.custom_op = None
+                                impl.o_proj.reduce_results = reduce_results
+                                rows = local_tokens if sequence_parallel else 5
+                                output = torch.empty(rows, 3)
+
+                                def scatter(out, projected, *, group, rank=rank):
+                                    torch.testing.assert_close(projected, partials[rank])
+                                    out.copy_(expected[local_start : local_start + local_tokens])
+
+                                with (
+                                    patch(
+                                        "vllm_ascend.attention.context_parallel.sfa_cp.get_tp_group", return_value=group
+                                    ),
+                                    patch("torch.distributed.all_to_all_single", side_effect=exchange) as a2a,
+                                    patch("torch.distributed.reduce_scatter_tensor", side_effect=scatter) as rs,
+                                ):
+                                    if sequence_parallel:
+                                        metadata = SimpleNamespace(
+                                            dsa_cp_context=SimpleNamespace(num_tokens=5, local_start=local_start)
+                                        )
+                                        impl._finalize_sequence_parallel_o_proj(
+                                            local_hidden, output, False, metadata, 1.0
+                                        )
+                                        reference = expected[local_start : local_start + local_tokens]
+                                        rs.assert_called_once()
+                                    else:
+                                        impl._finalize_o_proj(local_hidden, output, False)
+                                        reference = expected[:5] if reduce_results else partials[rank][:5]
+                                        rs.assert_not_called()
+                                if tp_size == 1 and not full_switch and not sequence_parallel:
+                                    a2a.assert_not_called()
+                                else:
+                                    a2a.assert_called_once()
+                                torch.testing.assert_close(output, reference)
 
     def test_local_input_rejects_inconsistent_layout_metadata(self):
         impl = self._make_impl()

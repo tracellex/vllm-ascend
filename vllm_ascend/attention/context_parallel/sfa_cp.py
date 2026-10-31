@@ -860,7 +860,13 @@ class AscendSFADSACPImpl(OProjWeightSwitchMixin, AscendSFAImpl):
         output,
         gather_full_o_proj,
     ):
-        if not self.enable_dsa_cp_full_o_proj:
+        # Legacy custom projections own their head exchange. A regular
+        # RowParallelLinear still expects local heads, including on a KV
+        # consumer where full-weight switching is disabled. Its DSA-CP input
+        # contains all heads for local tokens, so use the exchange below.
+        if not self.enable_dsa_cp_full_o_proj and (
+            self.tp_size == 1 or getattr(self.o_proj, "custom_op", None) is not None
+        ):
             return super()._finalize_o_proj(
                 attn_output,
                 output,
