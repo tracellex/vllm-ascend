@@ -9,10 +9,12 @@ import torch
 
 from vllm_ascend import envs
 
-TRACE_LAYERS = frozenset({0, 39, 40})
+TRACE_LAYERS = frozenset(range(78))
 MAX_TRACE_REQUESTS = 1
-MAX_TRACE_ROWS = 9
-MAX_PULL_RECORDS = 32
+MAX_TRACE_ROWS = 32
+# GLM-5.3: 78 main + 21 full indexer caches, one source replica each.
+# Even a conservative one-indexer-per-layer bound is 156 records/request.
+MAX_PULL_RECORDS = 256
 
 
 def selected_layer(name):
@@ -21,13 +23,8 @@ def selected_layer(name):
 
 
 def sample_rows(count):
-    if count <= 0:
-        return []
-    rows = {0, count - 1}
-    for part in (1, 2, 3):
-        boundary = count * part // 4
-        rows.update((max(0, boundary - 1), min(count - 1, boundary)))
-    return sorted(rows)[:MAX_TRACE_ROWS]
+    # Whole short requests only. Reject larger chunks rather than sampling.
+    return list(range(count)) if 0 < count <= MAX_TRACE_ROWS else []
 
 
 def read_slots(cache, slots):
@@ -126,6 +123,8 @@ def state_for(owner):
 def trace_p(owner, layer, phase, slots, caches, values=()):
     if not envs.VLLM_ASCEND_KV_TRACE or not selected_layer(layer):
         return
+    if not 0 < slots.numel() <= MAX_TRACE_ROWS:
+        return
     ids = real_request_ids()
     # This diagnostic intentionally only supports a cold single-request probe.
     if len(ids) != 1:
@@ -156,6 +155,8 @@ def trace_p(owner, layer, phase, slots, caches, values=()):
 def record_pull(owner, request, layer, spec, local_blocks, remote_blocks, session, group_id):
     if not envs.VLLM_ASCEND_KV_TRACE or not selected_layer(layer) or not local_blocks:
         return
+    if not 0 < request.get("prompt_tokens", 0) <= MAX_TRACE_ROWS or request.get("num_computed_tokens", 0) != 0:
+        return
     state = state_for(owner)
     request_id = request["request_id"]
     with state.lock:
@@ -174,7 +175,8 @@ def record_pull(owner, request, layer, spec, local_blocks, remote_blocks, sessio
             local_blocks=[local_blocks[i] for i in chosen],
             remote_blocks=[remote_blocks[i] for i in chosen],
             spec=spec,
-            num_computed_tokens=request.get("num_computed_tokens", 0),
+            num_computed_tokens=request["num_computed_tokens"],
+            prompt_tokens=request["prompt_tokens"],
         )
         records = state.pulls.setdefault(request_id, [])
         if len(records) >= MAX_PULL_RECORDS:
@@ -187,6 +189,9 @@ def trace_d_complete(owner, request_id):
     if not envs.VLLM_ASCEND_KV_TRACE:
         return
     state = state_for(owner)
+    with state.lock:
+        if not state.pulls.get(request_id):
+            return
     if not state.admit(request_id, "d_complete"):
         return
     with state.lock:
@@ -224,6 +229,7 @@ def trace_d_complete(owner, request_id):
                 pulls=records,
                 records_truncated=truncated,
                 sample_only=True,
+                registered_layers=sorted(name for name in owner.kv_caches if selected_layer(name)),
                 tp_rank=owner.tp_rank,
                 local_handshake_port=getattr(getattr(owner, "local_metadata", None), "handshake_port", None),
             ),

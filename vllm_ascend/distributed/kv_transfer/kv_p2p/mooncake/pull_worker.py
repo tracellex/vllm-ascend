@@ -27,7 +27,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_ascend import envs
-from vllm_ascend.attention.context_parallel.kv_trace import KVTrace, record_pull, trace_d_complete
+from vllm_ascend.attention.context_parallel.kv_trace import MAX_TRACE_ROWS, KVTrace, record_pull, trace_d_complete
 from vllm_ascend.core.kv_cache_interface import (
     AscendSFAIndexerCacheSpec,
     is_circular_kv_cache_spec,
@@ -84,7 +84,7 @@ class MooncakePullRecvingThread(threading.Thread):
         super().__init__(daemon=True, name="MooncakePullRecvingThread")
         self.engine = engine
         self._kv_diag_trace = KVTrace()
-        self._kv_trace_remote_ids = {}
+        self._kv_trace_request_info = {}
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.kv_cache_config = kv_cache_config
@@ -541,7 +541,15 @@ class MooncakePullRecvingThread(threading.Thread):
     ) -> set[str]:
         """Build and execute transfer buckets for one producer engine."""
         if envs.VLLM_ASCEND_KV_TRACE:
-            self._kv_trace_remote_ids = {key: value.remote_request_id for key, value in requests.items()}
+            self._kv_trace_request_info = {
+                key: dict(
+                    remote_request_id=value.remote_request_id,
+                    prompt_tokens=value.remote_num_prompt_tokens,
+                    num_computed_tokens=value.num_computed_tokens,
+                )
+                for key, value in requests.items()
+                if len(requests) == 1 and 0 < value.local_num_prompt_tokens <= MAX_TRACE_ROWS
+            }
         remote_metadata = self._get_remote_metadata(remote_engine_id, remote_host, remote_port)
         tp_rank_groups_by_pp_rank = self.remote_tp_rank_groups[remote_engine_id]
         layer_pairs_by_pp_rank = self.remote_layer_index_pairs[remote_engine_id]
@@ -1444,11 +1452,13 @@ class MooncakePullRecvingThread(threading.Thread):
                         remote_tp_rank=remote_tp_rank,
                     )
                     for request_id, local_blocks, remote_blocks in entries:
+                        if request_id not in self._kv_trace_request_info:
+                            continue
                         record_pull(
                             self,
                             dict(
                                 request_id=request_id,
-                                remote_request_id=self._kv_trace_remote_ids.get(request_id),
+                                **self._kv_trace_request_info[request_id],
                                 remote_handshake_port=tp_metadata.handshake_port,
                             ),
                             layer,
