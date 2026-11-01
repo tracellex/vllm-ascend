@@ -30,6 +30,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     is_pcp_decode_sharding_enabled,
 )
 from vllm_ascend.attention.context_parallel.kv_boundary_trace import trace_attention
+from vllm_ascend.attention.context_parallel.topk_chain_trace import trace_topk_backend
 from vllm_ascend.attention.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_metadata
 from vllm_ascend.attention.utils import (
     MLAPO_MAX_SUPPORTED_TOKENS,
@@ -2150,16 +2151,22 @@ class AscendSFAImpl(MLAAttentionImpl):
                 compute_topk=not self.skip_topk and has_local_query,
                 attn_q_gather_handle=self._get_indexer_attn_q_gather_handle(attn_metadata),
             )
+            if not self.skip_topk:
+                trace_topk_backend(self, "selector_output", attn_metadata, topk_indices)
             if self.skip_topk:
                 topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
             elif self.use_index_cache and has_local_query:
                 self._update_indexcache_topk_indices(topk_indices)
+                trace_topk_backend(self, "selector_cached", attn_metadata, topk_indices)
         elif self.skip_topk:
             # Static shared-index layers keep no runtime indexer cache and
             # only reuse the shared top-k indices.
             topk_indices = self._get_indexcache_topk_indices(parallel_context.topk_num_tokens)
         else:
             raise RuntimeError(f"skip_topk is False but indexer is None. layer_name={self.layer_name}.")
+
+        if self.skip_topk:
+            trace_topk_backend(self, "shared_consume", attn_metadata, topk_indices)
 
         # Notify for every layer that wrote the cache, not just indexer layers:
         # by this point all of the layer's KV (main + indexer) has been

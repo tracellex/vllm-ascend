@@ -36,6 +36,7 @@ from vllm.model_executor.models.utils import extract_layer_index
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
 
+from vllm_ascend.attention.context_parallel.topk_chain_trace import trace_topk_model
 from vllm_ascend.utils import is_mtp_layer, should_reuse_topk
 from vllm_ascend.worker.v2 import pp_transport
 from vllm_ascend.worker.v2.pp_transport import (
@@ -402,6 +403,7 @@ def _patched_forward(
         assert intermediate_tensors is not None
         hidden_states = intermediate_tensors["hidden_states"]
         residual = intermediate_tensors["residual"]
+        trace_topk_model(self, "pp_model_receive", positions, intermediate_tensors)
         if self._use_upstream_aux_relay:
             aux_hidden_states = self.collect_remote_aux_hidden_states(intermediate_tensors)
         else:
@@ -455,6 +457,7 @@ def _patched_forward(
                 aux_hidden_states,
             )
         if self.send_pp_topk_indices:
+            trace_topk_model(self, "pp_model_send", positions)
             assert self.topk_indices_buffer is not None
             num_tokens = positions.shape[0]
             pp_transport.add_pp_transport_tensors(

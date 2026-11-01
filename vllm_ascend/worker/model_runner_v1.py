@@ -130,6 +130,7 @@ from vllm_ascend.attention.attention_c8_mxfp import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend, AscendAttentionState
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSACPMetadataBuilder
 from vllm_ascend.attention.context_parallel.sfa_cp import AscendSFADCPMetadataBuilder
+from vllm_ascend.attention.context_parallel.topk_chain_trace import trace_topk_copy
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.utils import (
@@ -3297,6 +3298,7 @@ class NPUModelRunner(GPUModelRunner):
 
         if sync_self:
             assert intermediate_tensors is not None
+            trace_topk_copy(self, "runner_before_copy", num_tokens, intermediate_tensors, self.intermediate_tensors)
             for k, v in intermediate_tensors.items():
                 if k not in self.intermediate_tensors.tensors:
                     base_tensor = self.intermediate_tensors["hidden_states"]
@@ -3306,6 +3308,7 @@ class NPUModelRunner(GPUModelRunner):
                 self.intermediate_tensors[k][:copy_len].copy_(
                     v[:copy_len], non_blocking=True
                 )
+            trace_topk_copy(self, "runner_after_copy", num_tokens, intermediate_tensors, self.intermediate_tensors)
 
         return IntermediateTensors(
             {
